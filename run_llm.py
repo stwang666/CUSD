@@ -14,14 +14,12 @@ import traceback
 from pathlib import Path
 from datetime import datetime
 
-os.environ["HF_ALLOW_CODE_EVAL"] = "1"
-
 import torch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from cusd.framework import cusd_merge_full, plain_merge_full
+import gsm8k_eval
 from methods import METHODS
 
 
@@ -33,11 +31,14 @@ EXPERT_CONFIGS = {
     5: ["instruction", "math", "multilingual", "coding", "safety"],
 }
 
+GSM8K = {
+    "tasks": [gsm8k_eval.TASK],
+    "num_fewshot": gsm8k_eval.SHOTS,
+    "primary_metric": gsm8k_eval.PRIMARY,
+}
+
 EVAL_DIMENSIONS_3 = {
-    "math": {
-        "tasks": ["gsm8k"],
-        "primary_metric": "exact_match,flexible-extract",
-    },
+    "math": GSM8K,
     "multilingual": {
         "tasks": ["mmlu"],
         "primary_metric": "acc,none",
@@ -49,8 +50,8 @@ EVAL_DIMENSIONS_3 = {
 }
 
 EVAL_DIMENSIONS_5 = {
+    "math_gsm8k": GSM8K,
     "instruction": {"tasks": ["ifeval"], "primary_metric": "prompt_level_strict_acc,none"},
-    "math_gsm8k": {"tasks": ["gsm8k"], "primary_metric": "exact_match,flexible-extract"},
     "math_math": {"tasks": ["hendrycks_math"], "primary_metric": "exact_match,flexible-extract"},
     "multilingual_mmlu": {"tasks": ["mmlu"], "primary_metric": "acc,none"},
     "multilingual_arc": {"tasks": ["arc_challenge"], "primary_metric": "acc_norm,none"},
@@ -113,11 +114,10 @@ def load_task_vectors(tv_dir, expert_names):
 # Evaluation
 # ==============================================================================
 def evaluate_merged_tv(merged_tv, base_model_path, eval_dims, config_name,
-                       device="cuda", limit=None, seed=42):
-    """Apply merged TV to base model and evaluate with lm-eval."""
+                       device="cuda", limit=None, seed=42, gsm8k_batch_size=16,
+                       save_gsm8k_samples=False):
+    """Apply the merge and run the CUSD GSM8K and generic lm-eval paths."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    import lm_eval
-    from lm_eval.models.huggingface import HFLM
 
     print(f"\n{'='*60}", flush=True)
     print(f"Evaluating: {config_name}", flush=True)
@@ -152,8 +152,7 @@ def evaluate_merged_tv(merged_tv, base_model_path, eval_dims, config_name,
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model_wrapper = HFLM(pretrained=base_model, tokenizer=tokenizer, batch_size=32)
-
+    model_wrapper = None
     results = {}
     dimension_scores = {}
 
@@ -163,6 +162,29 @@ def evaluate_merged_tv(merged_tv, base_model_path, eval_dims, config_name,
         primary_metric = dim_config["primary_metric"]
 
         print(f"\n--- {dim_name} ({tasks}) ---", flush=True)
+
+        # Score raw completions before HFLM wraps the model.
+        if tasks == [gsm8k_eval.TASK]:
+            report = gsm8k_eval.evaluate_gsm8k(
+                base_model, tokenizer, limit=limit, seed=seed,
+                batch_size=gsm8k_batch_size,
+                save_samples=save_gsm8k_samples,
+            )
+            score = report["summary"][primary_metric]["accuracy"]
+            dimension_scores[dim_name] = score
+            results[dim_name] = {
+                "tasks": {gsm8k_eval.TASK: report}, "primary_score": score,
+                "elapsed_sec": round(time.time() - dim_start, 1), "status": "success",
+            }
+            print(f"  {dim_name} ({primary_metric}): {score}", flush=True)
+            continue
+
+        if model_wrapper is None:
+            os.environ["HF_ALLOW_CODE_EVAL"] = "1"
+            import lm_eval
+            from lm_eval.models.huggingface import HFLM
+
+            model_wrapper = HFLM(pretrained=base_model, tokenizer=tokenizer, batch_size=32)
 
         try:
             eval_kwargs = {
@@ -284,6 +306,9 @@ def parse_args():
                         help="Consensus TA: per-expert tall mask threshold")
 
     # Evaluation
+    parser.add_argument("--gsm8k-only", action="store_true",
+                        help="Only evaluate the merged model on GSM8K-CoT")
+    gsm8k_eval.add_gsm8k_args(parser)
     parser.add_argument("--limit", type=int, default=None,
                         help="Evaluation sample limit (None = full)")
     parser.add_argument("--seed", type=int, default=42)
@@ -304,16 +329,21 @@ def make_task_id(args):
         method_params = f"_k{args.consensus_k}_l{args.consensus_lamda}"
 
     scaling_str = f"_s{args.ta_scaling}" if args.ta_scaling != 1.0 else ""
-    return f"{args.mode}_{args.method}{method_params}{scaling_str}{beta_str}_{args.model}_{args.experts}exp"
+    task_id = f"{args.mode}_{args.method}{method_params}{scaling_str}{beta_str}_{args.model}_{args.experts}exp"
+    return f"{task_id}_gsm8k" if args.gsm8k_only else task_id
 
 
 def main():
+    from cusd.framework import cusd_merge_full, plain_merge_full
+
     args = parse_args()
     overall_start = time.time()
     task_id = make_task_id(args)
 
     expert_names = EXPERT_CONFIGS[args.experts]
     eval_dims = EVAL_DIMENSIONS_3 if args.experts == 3 else EVAL_DIMENSIONS_5
+    if args.gsm8k_only:
+        eval_dims = {k: v for k, v in eval_dims.items() if v == GSM8K}
 
     results_dir = Path(args.results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -368,6 +398,7 @@ def main():
     eval_results, eval_summary = evaluate_merged_tv(
         merged_tv, args.base_path, eval_dims,
         config_name=task_id, device=device, limit=args.limit, seed=args.seed,
+        gsm8k_batch_size=args.gsm8k_batch_size, save_gsm8k_samples=args.save_gsm8k_samples,
     )
 
     del merged_tv
